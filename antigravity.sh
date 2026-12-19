@@ -171,9 +171,12 @@ install_or_update() {
     echo "Downloading and extracting Antigravity..."
     sudo mkdir -p /opt
     STAGING_DIR=$(sudo mktemp -d /opt/antigravity.staging.XXXXXX)
+    sudo chmod 755 "$STAGING_DIR"
 
     curl -fL --progress-bar "$url" | sudo tar -xz -C "$STAGING_DIR"
+    sudo chmod 755 "$STAGING_DIR"
     unwrap_single_dir "$STAGING_DIR"
+    sudo chmod 755 "$STAGING_DIR"
 
     local bin_rel
     if ! bin_rel=$(find_main_binary "$STAGING_DIR"); then
@@ -182,7 +185,6 @@ install_or_update() {
         return 1
     fi
 
-    sudo chmod 755 "$STAGING_DIR"
     sudo rm -rf /opt/antigravity
     sudo mv "$STAGING_DIR" /opt/antigravity
     STAGING_DIR=""
