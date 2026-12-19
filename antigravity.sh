@@ -86,6 +86,75 @@ fetch_latest_release() {
     fi
 }
 
+unwrap_single_dir() {
+    local dir="$1"
+    local depth=0
+    while (( depth < 3 )); do
+        local entries=()
+        local entry
+        while IFS= read -r -d '' entry; do
+            entries+=("$entry")
+        done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+
+        if (( ${#entries[@]} == 1 )) && [[ -d "${entries[0]}" ]]; then
+            local nested="${entries[0]}"
+            local tmp_nested="$dir/.unwrap_tmp_$$_${depth}"
+            sudo mv "$nested" "$tmp_nested"
+            sudo bash -c 'shopt -s dotglob nullglob; mv "$1"/* "$2"/ && rmdir "$1"' _ "$tmp_nested" "$dir"
+            depth=$((depth + 1))
+        else
+            break
+        fi
+    done
+}
+
+find_main_binary() {
+    local root_dir="$1"
+    local rel candidate=""
+
+    # 1. Known executable names in root or bin/
+    for rel in \
+        "antigravity-app" \
+        "antigravity" \
+        "Antigravity" \
+        "bin/antigravity" \
+        "bin/antigravity-app" \
+        "bin/Antigravity"; do
+        if [[ -f "$root_dir/$rel" ]]; then
+            printf '%s\n' "$rel"
+            return 0
+        fi
+    done
+
+    # 2. Case-insensitive *antigravity* executable in depth 1-2 (excluding resources/ and non-binaries)
+    candidate=$(find "$root_dir" -maxdepth 2 \
+        -path "$root_dir/resources" -prune -o \
+        -type f -iname "*antigravity*" \
+        ! -name "*.so" ! -name "*.so.*" \
+        ! -name "*.png" ! -name "*.svg" ! -name "*.ico" \
+        ! -name "*.pak" ! -name "*.bin" ! -name "*.dat" \
+        ! -name "*.json" ! -name "*.txt" ! -name "*.html" ! -name "*.yml" ! -name "*.yaml" \
+        ! -name "*.asar" ! -name "*.desktop" \
+        -perm -u+x -print 2>/dev/null | head -n 1 || true)
+    if [[ -n "$candidate" ]]; then
+        printf '%s\n' "${candidate#"$root_dir"/}"
+        return 0
+    fi
+
+    # 3. Fallback: largest executable binary at root (Electron main binary), excluding helpers/libs
+    candidate=$(find "$root_dir" -maxdepth 1 -type f -perm -u+x \
+        ! -name "chrome-sandbox" \
+        ! -name "chrome_crashpad_handler" \
+        ! -name "*.so" ! -name "*.so.*" \
+        -printf '%s\t%P\n' 2>/dev/null | sort -rn | head -n 1 | cut -f2- || true)
+    if [[ -n "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+
+    return 1
+}
+
 install_or_update() {
     local url="$DOWNLOAD_URL"
     if [[ -z "$url" ]]; then
@@ -103,19 +172,14 @@ install_or_update() {
     sudo mkdir -p /opt
     STAGING_DIR=$(sudo mktemp -d /opt/antigravity.staging.XXXXXX)
 
-    local tar_args=(-xz -C "$STAGING_DIR")
-    local first_entry
-    first_entry=$(curl -fsSL --range 0-4096 "$url" 2>/dev/null | tar -tz 2>/dev/null | head -n 1 || true)
-    if [[ "$first_entry" =~ ^[^/]+/ ]]; then
-        tar_args+=(--strip-components=1)
-    fi
+    curl -fL --progress-bar "$url" | sudo tar -xz -C "$STAGING_DIR"
+    unwrap_single_dir "$STAGING_DIR"
 
-    curl -fL --progress-bar "$url" | sudo tar "${tar_args[@]}"
-
-    local nested_dir
-    nested_dir=$(find "$STAGING_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1 || true)
-    if [[ -n "$nested_dir" && ! -f "$STAGING_DIR/antigravity" && -f "$nested_dir/antigravity" ]]; then
-        sudo bash -c 'shopt -s dotglob nullglob; mv "$1"/* "$2"/ && rmdir "$1"' _ "$nested_dir" "$STAGING_DIR" 2>/dev/null || true
+    local bin_rel
+    if ! bin_rel=$(find_main_binary "$STAGING_DIR"); then
+        echo "Error: Could not locate the Antigravity executable in the downloaded archive." >&2
+        echo "Your existing installation (if any) was left untouched." >&2
+        return 1
     fi
 
     sudo chmod 755 "$STAGING_DIR"
@@ -123,12 +187,8 @@ install_or_update() {
     sudo mv "$STAGING_DIR" /opt/antigravity
     STAGING_DIR=""
 
-    local bin_file
-    bin_file=$(find /opt/antigravity -maxdepth 2 -type f \( -name "antigravity" -o -name "Antigravity" \) -perm -u+x 2>/dev/null | head -n 1 || true)
-    if [[ -z "$bin_file" ]]; then
-        bin_file="/opt/antigravity/antigravity"
-    fi
-    sudo chmod +x "$bin_file" 2>/dev/null || true
+    local bin_file="/opt/antigravity/$bin_rel"
+    sudo chmod +x "$bin_file"
     sudo mkdir -p /usr/local/bin
     sudo ln -sf "$bin_file" /usr/local/bin/antigravity
 
@@ -155,7 +215,7 @@ try:
         def find_icon(node):
             if "files" in node:
                 for k, v in node["files"].items():
-                    if k == "icon.png": return v
+                    if k.lower() in ("icon.png", "antigravity.png"): return v
                     res = find_icon(v)
                     if res: return res
             return None
@@ -196,7 +256,7 @@ EOF
 
     local ver_display="${VERSION:-latest}"
     echo -e "\nInstalled/Updated Antigravity v${ver_display}."
-    echo "Executable: /usr/local/bin/antigravity"
+    echo "Executable: /usr/local/bin/antigravity -> $bin_file"
     echo "Desktop file: $desktop_file"
 }
 
@@ -229,6 +289,8 @@ main() {
     local status="Not installed"
     if [[ -d /opt/antigravity && -x /usr/local/bin/antigravity ]]; then
         status="Installed (/opt/antigravity)"
+    elif [[ -d /opt/antigravity ]]; then
+        status="Installed (/opt/antigravity, broken symlink)"
     fi
 
     local ver_label="${VERSION:-Unavailable (Manual paste required)}"
